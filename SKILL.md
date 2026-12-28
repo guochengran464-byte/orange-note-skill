@@ -7,7 +7,7 @@ description: >
   when the user requests Orange Note or authorizes operations in that workspace.
 ---
 
-# Orange Note — v5.0.0
+# Orange Note — v5.1.0
 
 Local macOS adaptation: use `scripts/sn` in place of `python scripts/sn.py` on
 macOS/Linux. It finds Codex's bundled Python without invoking Apple's developer
@@ -119,9 +119,29 @@ a Jupyter kernel, so they stay responsive even under high host load.
 - Writes/uploads stage and verify a temporary file before atomic publication.
   Existing destinations are preserved unless `--overwrite` is authorized.
   Download publication also preserves existing files.
-- Downloads use 256 KiB chunks and workspace-bound `.part` metadata. Source changes
-  invalidate resume. Default remote SHA-256 covers files up to 64 MiB; larger files
-  report `size_only`. Uploads are limited to 4 MiB.
+- On macOS, use ordinary `get` or `sync-down`. New files >= 8 MiB default to
+  `durable` with six concurrent 16 MiB ranges, a 45 s deadline per attempt and
+  up to five network retries. Durable transfers with a checkpoint also back off
+  on transient service errors (including HTTP 503) for up to eight recovery attempts.
+  On a confirmed workspace restart use `connect --refresh` before resuming.
+  An ephemeral, origin-checked loopback receiver
+  writes blocks at their exact offsets. Keep scripts/durable.js with sn.py.
+- After a crash, restart or long outage, rerun the same command with the same
+  remote and output path. Keep both `.snpart` and `.snpart.json`. Reuse the
+  saved workspace. Each recorded block is rehashed. Only missing or damaged
+  blocks transfer. The file may be sparse, so its apparent length is not progress.
+  A changed workspace, source size or timestamp stops reuse. Choose a new output
+  path for a changed source. Preserve old partials unless cleanup is authorized.
+- Durable downloads verify the complete SHA-256 with a remote background job
+  unless `--expected-sha256 HEX` provides the digest or `--no-verify` is explicit.
+  Keep the job ID for recovery. Checksums must match before publication.
+- If localhost delivery is blocked, use `--transport parallel` (browser assembly
+  with automatic saving to ~/Downloads) or `--transport range` (256 KiB .part
+  resume). Existing .parallel.json and .part transfers retain their original
+  transport. Legacy modes automatically verify files up to 64 MiB. For a known
+  stable contiguous prefix use `--resume-from PREFIX --expected-sha256 HEX`
+  with browser assembly. Never treat a sparse .snpart as a contiguous prefix.
+  Uploads are limited to 4 MiB.
 - Where a server exposes the target size through HTTP Content-Range and it differs
   from Contents metadata, symbolic-link downloads verify the target via the
   controller-owned kernel. A server that hides the range total cannot be assumed

@@ -1,5 +1,10 @@
 # Compatibility
 
+v5.1.0 defaults to durable large downloads on macOS. Requires Python 3 with
+POSIX positioned I/O, the bundled durable.js and browser access to loopback.
+Windows retains the previous range mode. No browser extension changes are needed
+on the tested Mac.
+
 v4.2.0 supports BrowserSkill 0.4 shared control and keeps independent conversation
 pages within a five-minute idle window. Its current validation scope is recorded
 in `docs/VALIDATION_v4.2.0.md`.

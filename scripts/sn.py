@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Orange Note browser-backed agent operations, v4.2.0.
+"""Orange Note browser-backed agent operations, v5.1.0.
 Provides file inspection/transfer, bounded execution and persistent jobs through
 the built-in Jupyter workspace connector. Browser credentials stay in the page.
 The existing sn.py filename and runtime configuration remain compatible.
@@ -12,7 +12,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 HERE = os.path.dirname(os.path.abspath(__file__))
 SKILL_DIR = os.path.dirname(HERE)
 RUNTIME_JS_PATH = os.path.join(HERE, "jupyter_runtime.js")
-CONTROLLER_VERSION = "5.0.0"
+CONTROLLER_VERSION = "5.1.0"
 LOGICAL_SESSION_ID = None
 _ACTIVE_BROWSER_SESSION = None
 
@@ -820,7 +820,16 @@ def ensure_session(force=False):
 
 
 def _agent_tabs(session_id):
-    listed = bsk("tab", "list", session=session_id, timeout=30)
+    # A hard-stopped CLI can leave a prior observation settling briefly.
+    for delay in (0, 0.5, 1, 2, 4):
+        if delay:
+            time.sleep(delay)
+        try:
+            listed = bsk("tab", "list", session=session_id, timeout=30)
+            break
+        except Bridge as exc:
+            if delay == 4 or "Previous operation is still settling; this action was not dispatched" not in str(exc):
+                raise
     tabs = listed.get("tabs") if isinstance(listed, dict) else None
     return [t for t in (tabs or []) if isinstance(t, dict) and t.get("scope") == "agent"]
 
@@ -1264,8 +1273,333 @@ def _remote_sha256(server_path, size):
     return parts[0] if parts else None
 
 
-def get_file(remote, out, overwrite=False, verify=True):
-    """Download one Contents-root file in bounded ranges, resumably and without a kernel."""
+def _parallel_file(contents, tab, session_id, out, record, downloads, prefix=None):
+    """Download bounded ranges inside the browser. Only status crosses the bridge."""
+    receipt = out + ".parallel.json"
+    size = record["size"]
+    offset = os.path.getsize(prefix) if prefix else 0
+    if prefix and (not os.path.isfile(prefix) or not 0 < offset < size):
+        raise ValueError("invalid_resume_prefix")
+    source = dict(record, offset=offset)
+    saved = _read_json(receipt)
+    if os.path.lexists(receipt):
+        token = saved.get("token")
+        if (saved.get("source") != source or not isinstance(token, str)
+                or not re.fullmatch("[0-9a-f]{32}", token)):
+            raise Bridge("parallel_receipt_mismatch: inspect " + receipt)
+    else:
+        token = uuid.uuid4().hex
+        saved = {"source": source, "token": token, "started": time.time()}
+        with open(receipt, "x", encoding="utf-8") as fh:
+            json.dump(saved, fh)
+
+    name = "sn-" + token + ".bin"
+    staged = os.path.join(downloads, name)
+    key = "__sn_" + token
+    if not os.path.lexists(staged):
+        with open(os.path.join(HERE, "parallel.js"), encoding="utf-8") as fh:
+            js = fh.read().strip()
+        args = [contents, key, offset, size, name]
+        status = _eval_js(tab, js + "(" + ",".join(map(json.dumps, args)) + ")", 30, session_id)
+        previous = -1
+        last = time.monotonic()
+        while not os.path.lexists(staged):
+            if not status or status.get("error"):
+                if status and status.get("error"):
+                    _release_parallel(tab, session_id, key)
+                raise Bridge("parallel_download_failed: " + str(status))
+            if status["bytes"] != previous:
+                last = time.monotonic()
+                previous = status["bytes"]
+                speed = previous / max(0.001, time.time()-saved["started"]) / 1e6
+                print(f'{previous + offset}/{size} bytes, retries={status["retries"]}, '
+                      f'{speed:.2f} MB/s', file=sys.stderr, flush=True)
+            if time.monotonic() - last > 300:
+                raise Bridge("parallel_download_stalled: check browser downloads for " + staged)
+            time.sleep(1 if status.get("done") else 5)
+            status = _eval_js(tab, f"window.{key}?.status", 30, session_id)
+        _release_parallel(tab, session_id, key)
+
+    elapsed = max(0.001, time.time()-saved["started"])
+    if os.path.islink(staged) or not os.path.isfile(staged) or os.path.getsize(staged) != size-offset:
+        raise Bridge("parallel_download_size_or_type_mismatch: " + staged)
+    if prefix:
+        combined = staged + ".joined"
+        with open(combined, "xb") as dest:
+            try:
+                for src in (prefix, staged):
+                    with open(src, "rb") as fh:
+                        shutil.copyfileobj(fh, dest, 4 << 20)
+                if dest.tell() != size:
+                    raise Bridge("resume_prefix_changed")
+            except BaseException:
+                os.remove(combined)
+                raise
+        return combined, elapsed, offset, staged
+    return staged, elapsed, 0, None
+
+
+def _release_parallel(tab, session_id, key):
+    _eval_js(tab, f"(() => {{ const s=window.{key}; if(s) {{ s.controller.abort(); "
+             f"if(s.url) URL.revokeObjectURL(s.url); delete window.{key}; }} }})()", 30, session_id)
+
+
+DURABLE_BLOCK = 16 << 20
+
+
+def _save_download_state(path, state):
+    tmp = path + "." + uuid.uuid4().hex
+    with open(os.open(tmp, os.O_WRONLY | os.O_EXCL | os.O_CREAT, 0o600), "w", encoding="utf-8") as fh:
+        json.dump(state, fh, separators=(",", ":"))
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+def _missing_blocks(fd, state):
+    """Validate actual bytes, including non-contiguous blocks after a hard stop."""
+    size = state["source"]["size"]
+    blocks = state["blocks"]
+    missing, valid = [], 0
+    for i, start in enumerate(range(0, size, DURABLE_BLOCK)):
+        n = min(DURABLE_BLOCK, size - start)
+        digest = blocks.pop(str(i), None)
+        if digest:
+            data = os.pread(fd, n, start)
+            if len(data) == n and hashlib.sha256(data).hexdigest() == digest:
+                blocks[str(i)] = digest
+                valid += n
+                continue
+        if missing and missing[-1][1] == i:
+            missing[-1][1] += 1
+        else:
+            missing.append([i, i+1])
+    return missing, valid
+
+
+def _receive_blocks(fd, state, receipt, contents, tab, session_id, ranges, resumed):
+    import http.server
+    import threading
+    token = uuid.uuid4().hex
+    key = "__sn_" + uuid.uuid4().hex
+    total = state["source"]["size"]
+    started = time.monotonic()
+    errors = []
+    print(f"Durable resume: {resumed} bytes verified, {sum(b-a for a,b in ranges)} missing blocks, "
+          f"first missing offset {ranges[0][0] * DURABLE_BLOCK}", file=sys.stderr, flush=True)
+
+    write_lock = threading.Lock()
+    committed = 0
+    finish = threading.Event()
+    disk_time = 0.0
+
+    class LocalServer(http.server.ThreadingHTTPServer):
+        # Ensure an interrupted transfer cannot write to a closed/reused file descriptor.
+        daemon_threads = False
+
+    class Receiver(http.server.BaseHTTPRequestHandler):
+        timeout = 20
+
+        def log_message(self, *args):
+            pass
+
+        def allowed(self):
+            return (self.headers.get("Origin") == INNER_ORIGIN
+                    and self.headers.get("Host") == "127.0.0.1:" + str(self.server.server_port)
+                    and self.path.startswith("/" + token + "/"))
+
+        def ack(self):
+            self.send_response(204)
+            self.send_header("Access-Control-Allow-Origin", INNER_ORIGIN)
+            self.send_header("Access-Control-Allow-Methods", "POST")
+            self.send_header("Access-Control-Allow-Private-Network", "true")
+            self.end_headers()
+
+        def do_OPTIONS(self):
+            self.ack() if self.allowed() else self.send_error(403)
+
+        def do_POST(self):
+            index = self.path.rsplit("/", 1)[-1]
+            if not self.allowed() or self.path != "/" + token + "/" + index or not re.fullmatch(r"0|[1-9][0-9]{0,11}", index):
+                return self.send_error(403)
+            i = int(index)
+            pos = i * DURABLE_BLOCK
+            n = min(DURABLE_BLOCK, total - pos)
+            if (n <= 0 or self.headers.get("Content-Length") != str(n)
+                    or self.headers.get("Transfer-Encoding") or not any(a <= i < b for a,b in ranges)):
+                return self.send_error(400)
+            data = self.rfile.read(n)
+            if len(data) != n:
+                return self.send_error(400)
+            digest = hashlib.sha256(data).hexdigest()
+            with write_lock:
+                self.commit(index, data, pos, n, digest)
+
+        def commit(self, index, data, pos, n, digest):
+            nonlocal committed, disk_time
+            if index in state["blocks"]:
+                return self.ack() if state["blocks"][index] == digest else self.send_error(409)
+            try:
+                writing = time.monotonic()
+                if os.pwrite(fd, data, pos) != n:
+                    raise OSError("short write")
+                os.fsync(fd)
+                state["blocks"][index] = digest
+                _save_download_state(receipt, state)
+                disk_time += time.monotonic() - writing
+                committed += n
+                if resumed + committed == total:
+                    finish.set()
+            except OSError as exc:
+                errors.append(str(exc))
+                return self.send_error(500)
+            self.ack()
+
+    with LocalServer(("127.0.0.1", 0), Receiver) as server:
+        endpoint = f"http://127.0.0.1:{server.server_port}/{token}/"
+        thread = threading.Thread(target=server.serve_forever, args=(0.1,), daemon=True)
+        thread.start()
+        try:
+            with open(os.path.join(HERE, "durable.js"), encoding="utf-8") as fh:
+                js = fh.read().strip()
+            args = [contents, key, endpoint, DURABLE_BLOCK, total, ranges]
+            status = _eval_js(tab, js + "(" + ",".join(map(json.dumps, args)) + ")", 30, session_id)
+            previous, last, checked = -1, started, started
+            while True:
+                if errors:
+                    raise Bridge("download_disk_error: " + errors[0])
+                if not status or status.get("error"):
+                    raise Bridge("durable_transfer_interrupted: " + str(status))
+                now = time.monotonic()
+                if previous != committed:
+                    previous, last = committed, now
+                    print(f'{resumed+previous}/{total} bytes, resumed={resumed}, retries={status["retries"]}, '
+                          f'{previous / max(0.001, now-started) / 1e6:.2f} MB/s', file=sys.stderr, flush=True)
+                if resumed + previous == total:
+                    print(f"Disk sync and write time: {disk_time:.2f}s", file=sys.stderr, flush=True)
+                    return now - started, status["retries"]
+                if now-last > 330:
+                    raise Bridge("durable_transfer_stalled")
+                # Progress comes from fsynced local writes. Inspect the browser
+                # occasionally for retry counts or sooner if progress has stopped.
+                if now-checked >= 45 or (now-last >= 12 and now-checked >= 10):
+                    status = _eval_js(tab, f"window.{key}?.status", 30, session_id)
+                    checked = time.monotonic()
+                finish.wait(4)
+        finally:
+            server.shutdown()
+            thread.join()
+            try:
+                _release_parallel(tab, session_id, key)
+            except Bridge:
+                pass
+
+
+def _start_download_checksum(path, state, receipt):
+    job = state.get("job")
+    if not job:
+        job = submit("sha256sum -- " + shlex.quote(path), cwd=WORK_ROOT, threads=1,
+                     idempotency_key="download:" + state["id"])["job_id"]
+        state["job"] = job
+        _save_download_state(receipt, state)
+    print("Verifying SHA-256 via " + job, file=sys.stderr, flush=True)
+    return job
+
+
+def _download_checksum(job):
+    deadline = time.monotonic() + 3600
+    while time.monotonic() < deadline:
+        result = poll_http(job)
+        status = result.get("status") or {}
+        if status.get("state") == "finished":
+            value = result.get("stdout_tail", "")[:64]
+            if status.get("exit_code") == 0 and re.fullmatch("[a-f0-9]{64}", value):
+                return value
+            raise Bridge("remote_checksum_failed: " + job)
+        time.sleep(4)
+    raise Bridge("remote_checksum_timeout: " + job)
+
+
+def _durable_file(out, record, contents, tab, session_id, overwrite, verify, expected):
+    import fcntl
+    part = out + ".snpart"
+    receipt = part + ".json"
+    with open(os.open(part, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), "r+b") as fh:
+        fd = fh.fileno()
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise Bridge("download_destination_busy") from exc
+        if os.fstat(fd).st_nlink != 1 or not os.path.samestat(os.fstat(fd), os.stat(part)):
+            raise Bridge("invalid_download_staging_file")
+        state = _read_json(receipt)
+        if os.path.lexists(receipt):
+            if state.get("source") != record or state.get("block_size") != DURABLE_BLOCK:
+                raise Bridge("download_source_changed_or_invalid_receipt: " + receipt)
+        else:
+            if os.fstat(fd).st_size:
+                raise Bridge("download_missing_receipt")
+            state = dict(source=record, block_size=DURABLE_BLOCK, blocks={}, id=uuid.uuid4().hex)
+        ranges, resumed = _missing_blocks(fd, state)
+        _save_download_state(receipt, state)
+        job = None
+        if not expected and verify:
+            job = _start_download_checksum(record["remote"], state, receipt)
+        elapsed, retries = 0, 0
+        if ranges:
+            elapsed, retries = _receive_blocks(fd, state, receipt, contents, tab, session_id, ranges, resumed)
+        size = record["size"]
+        if os.fstat(fd).st_size != size or len(state["blocks"]) != (size+DURABLE_BLOCK-1)//DURABLE_BLOCK:
+            raise Bridge("transfer_size_mismatch")
+        digest = hashlib.sha256()
+        fh.seek(0)
+        for block in iter(lambda: fh.read(4 << 20), b""):
+            digest.update(block)
+        local_sha = digest.hexdigest()
+        if job:
+            expected = _download_checksum(job)
+        meta = _remote_stat(contents, session_id, tab)
+        if meta != {"size":size, "last_modified":record["last_modified"]}:
+            raise Bridge("source_changed_during_transfer")
+        if expected and expected != local_sha:
+            raise Bridge("transfer_checksum_mismatch")
+        if overwrite:
+            os.replace(part, out)
+        else:
+            os.link(part, out)
+            os.remove(part)
+        os.remove(receipt)
+    return dict(ok=True, path=out, bytes=size, sha256=local_sha, transport="durable",
+                resumed_from=resumed, retries=retries, transfer_seconds=round(elapsed, 3),
+                MB_per_second=round((size-resumed)/max(.001, elapsed)/1e6, 2),
+                checksum_job=job, verified="sha256" if expected else "size_only")
+
+
+def get_file(remote, out, overwrite=False, verify=True, transport="auto", expected_sha256=None, resume_from=None):
+    """Retry only durable reads during temporary service outages, never uncertain jobs."""
+    delays = iter((10, 20, 40, 60, 90, 120, 120, 120))
+    while True:
+        try:
+            return _get_file_once(remote, out, overwrite, verify, transport, expected_sha256, resume_from)
+        except Bridge as exc:
+            message = str(exc)
+            temporary = message.startswith("jupyter_unavailable_kept_open:") or (
+                message.startswith("durable_transfer_interrupted:") and
+                any(reason in message for reason in ("transient_", "Failed to fetch", "AbortError", "NetworkError")))
+            delay = next(delays, None)
+            if (not temporary or delay is None or transport not in ("auto", "durable")
+                    or not os.path.isfile(os.path.abspath(out) + ".snpart.json")):
+                raise
+            print(f"Download checkpoint saved. Retrying in {delay}s: {message}", file=sys.stderr, flush=True)
+            time.sleep(delay)
+
+
+def _get_file_once(remote, out, overwrite=False, verify=True, transport="auto", expected_sha256=None, resume_from=None):
+    """Select durable concurrent downloads, browser assembly or legacy ranges."""
+    if expected_sha256 is not None and not re.fullmatch("[0-9a-f]{64}", expected_sha256):
+        raise ValueError("invalid_expected_sha256")
+    if resume_from and (not expected_sha256 or transport == "range"):
+        raise ValueError("resume_from_requires_expected_sha256_and_parallel")
     server_path, contents = _transfer_path(remote)
     tab = ensure_tab()
     session_id = ensure_session()
@@ -1280,50 +1614,87 @@ def get_file(remote, out, overwrite=False, verify=True):
               "remote": server_path, "size": meta["size"],
               "last_modified": meta["last_modified"]}
     resumed_from = 0
-    resumable = os.path.exists(part) and _read_json(sidecar) == record
-    if not resumable:
-        for stale in (part, sidecar):
-            try:
-                os.remove(stale)
-            except OSError:
-                pass
-        os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
-        with open(sidecar, "w", encoding="utf-8") as fh:
-            json.dump(record, fh)
-        with open(part, "xb"):
-            pass
-    else:
-        resumed_from = os.path.getsize(part)
-        if resumed_from > meta["size"]:
-            raise Bridge("partial_file_larger_than_source")
-
+    downloads = os.path.expanduser("~/Downloads")
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    if transport == "durable" or (
+            transport == "auto" and sys.platform == "darwin" and not resume_from
+            and (os.path.lexists(out + ".snpart.json") or (
+                meta["size"] >= 8 << 20 and not os.path.lexists(part)
+                and not os.path.lexists(out + ".parallel.json")))):
+        if resume_from or os.name != "posix":
+            raise ValueError("durable_requires_posix_and_no_prefix")
+        return _durable_file(out, record, contents, tab, session_id, overwrite, verify, expected_sha256)
+    parallel = bool(resume_from) or transport == "parallel" or (
+        transport == "auto" and sys.platform == "darwin"
+        and (os.path.lexists(out + ".parallel.json") or (
+            meta["size"] >= 8 * 1024 * 1024 and not os.path.lexists(part)
+            and os.path.isdir(downloads)
+            and os.stat(downloads).st_dev == os.stat(os.path.dirname(out)).st_dev)))
+    started = time.monotonic()
     digest = hashlib.sha256()
-    if resumed_from:
+    tail = None
+    if parallel:
+        if not os.path.isdir(downloads) or os.stat(downloads).st_dev != os.stat(os.path.dirname(out)).st_dev:
+            raise ValueError("parallel_requires_downloads_on_destination_volume")
+        part, elapsed, resumed_from, tail = _parallel_file(
+            contents, tab, session_id, out, record, downloads, resume_from)
+        sidecar = out + ".parallel.json"
         with open(part, "rb") as fh:
-            for block in iter(lambda: fh.read(1 << 20), b""):
+            for block in iter(lambda: fh.read(4 << 20), b""):
                 digest.update(block)
-    position = resumed_from
-    while position < meta["size"]:
-        end = min(position + TRANSFER_CHUNK, meta["size"]) - 1
-        chunk = _call_js("fetch_range", {"path": contents, "start": position, "end": end},
-                         tab, 60, session_id) or {}
-        data = chunk.get("data") or {}
-        if chunk.get("ok") is not True:
-            raise Bridge(f"transfer_chunk_failed: {data.get('status')} {data.get('error')}")
-        try:
-            payload = base64.b64decode(data.get("b64") or "", validate=True)
-        except (binascii.Error, ValueError) as exc:
-            raise Bridge("transfer_chunk_decode_failed") from exc
-        if len(payload) != end - position + 1:
-            raise Bridge(f"transfer_chunk_size_mismatch: expected {end - position + 1}, "
-                         f"got {len(payload)}")
-        with open(part, "ab") as fh:
-            fh.write(payload)
-        digest.update(payload)
-        position += len(payload)
+        # Recheck the browser session before publishing a long transfer.
+        global _ACTIVE_BROWSER_SESSION
+        _ACTIVE_BROWSER_SESSION = None
+        tab = ensure_tab()
+        session_id = ensure_session()
+    else:
+        resumable = os.path.exists(part) and _read_json(sidecar) == record
+        if not resumable:
+            for stale in (part, sidecar):
+                try:
+                    os.remove(stale)
+                except OSError:
+                    pass
+            os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
+            with open(sidecar, "w", encoding="utf-8") as fh:
+                json.dump(record, fh)
+            with open(part, "xb"):
+                pass
+        else:
+            resumed_from = os.path.getsize(part)
+            if resumed_from > meta["size"]:
+                raise Bridge("partial_file_larger_than_source")
+
+        if resumed_from:
+            with open(part, "rb") as fh:
+                for block in iter(lambda: fh.read(1 << 20), b""):
+                    digest.update(block)
+        position = resumed_from
+        while position < meta["size"]:
+            end = min(position + TRANSFER_CHUNK, meta["size"]) - 1
+            chunk = _call_js("fetch_range", {"path": contents, "start": position, "end": end},
+                             tab, 60, session_id) or {}
+            data = chunk.get("data") or {}
+            if chunk.get("ok") is not True:
+                raise Bridge(f"transfer_chunk_failed: {data.get('status')} {data.get('error')}")
+            try:
+                payload = base64.b64decode(data.get("b64") or "", validate=True)
+            except (binascii.Error, ValueError) as exc:
+                raise Bridge("transfer_chunk_decode_failed") from exc
+            if len(payload) != end - position + 1:
+                raise Bridge(f"transfer_chunk_size_mismatch: expected {end - position + 1}, "
+                             f"got {len(payload)}")
+            with open(part, "ab") as fh:
+                fh.write(payload)
+            digest.update(payload)
+            position += len(payload)
+
+        elapsed = max(0.001, time.monotonic() - started)
 
     if _remote_stat(contents, session_id, tab) != meta:
-        for stale in (part, sidecar):
+        for stale in (part, sidecar, tail):
+            if not stale:
+                continue
             try:
                 os.remove(stale)
             except OSError:
@@ -1332,8 +1703,10 @@ def get_file(remote, out, overwrite=False, verify=True):
     if os.path.getsize(part) != meta["size"]:
         raise Bridge("transfer_size_mismatch")
     local_sha = digest.hexdigest()
-    remote_sha = _remote_sha256(server_path, meta["size"]) if verify else None
+    remote_sha = expected_sha256 or (_remote_sha256(server_path, meta["size"]) if verify else None)
     if remote_sha and remote_sha != local_sha:
+        if tail:
+            os.remove(part)
         raise Bridge("transfer_checksum_mismatch")
     if overwrite:
         os.replace(part, out)
@@ -1345,10 +1718,14 @@ def get_file(remote, out, overwrite=False, verify=True):
         os.remove(part)
     try:
         os.remove(sidecar)
+        if tail:
+            os.remove(tail)
     except OSError:
         pass
     return {"ok": True, "path": out, "bytes": meta["size"], "sha256": local_sha,
-            "resumed_from": resumed_from,
+            "resumed_from": resumed_from, "transport": "parallel" if parallel else "range",
+            "transfer_seconds": round(elapsed, 3),
+            "MB_per_second": round((meta["size"] - resumed_from) / elapsed / 1e6, 2),
             "verified": "sha256" if remote_sha else "size_only"}
 
 
@@ -3972,6 +4349,10 @@ def main(argv):
     p.add_argument("--out", required=True, help="local destination path")
     p.add_argument("--overwrite", action="store_true", help="replace an existing local file")
     p.add_argument("--no-verify", action="store_true", help="skip the remote sha256 comparison")
+    p.add_argument("--resume-from", help="reuse a stable contiguous prefix with --expected-sha256")
+    p.add_argument("--expected-sha256", type=str.lower, help="require this SHA-256 before publication, even for large files")
+    p.add_argument("--transport", choices=("auto", "durable", "parallel", "range"), default="auto",
+                   help="auto uses disk-backed concurrent ranges on macOS for new files >=8 MiB")
     p = sub.add_parser("put", help="upload a local file under the Contents root (<= 4 MiB, or <= 64 MiB with --allow-large)")
     p.add_argument("local", help="local source path")
     p.add_argument("--remote", required=True, help="work/... destination under the Contents root")
@@ -4081,6 +4462,12 @@ def main(argv):
             a.subcmd, a.url = "connect", None
         with selected_session(session_id):
             return _dispatch(a)
+    except KeyboardInterrupt:
+        if a.subcmd not in ("get", "sync-down"):
+            raise
+        return _emit({"ok": False, "error": "download_interrupted",
+                      "recovery": "Keep the partial and manifest. Run the same command again."},
+                     failure_code=130)
     except (Bridge, ValueError, OSError) as exc:
         result = {"ok": False, "error": str(exc)}
         if session_id:
@@ -4127,7 +4514,8 @@ def _dispatch(a):
             _print(write_text(a.path, content, overwrite=bool(a.overwrite)))
         elif a.subcmd == "get":
             return _emit(get_file(a.remote, a.out, overwrite=a.overwrite,
-                                  verify=not a.no_verify))
+                                  verify=not a.no_verify, transport=a.transport,
+                                  expected_sha256=a.expected_sha256, resume_from=a.resume_from))
         elif a.subcmd == "put":
             return _emit(put_file(a.local, a.remote, overwrite=a.overwrite, allow_large=a.allow_large))
         elif a.subcmd == "sync-up":
