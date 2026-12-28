@@ -1,4 +1,13 @@
-# v4.2.0 release checks
+# v5.1.0 local release checks
+
+- Run Python unit tests and Node runtime tests.
+- Verify the large-file download using a new output path. Interrupt twice, corrupt
+  one test block and check the resume offsets and full SHA-256.
+- Check the local archive includes all runtime scripts and excludes local state.
+- Keep workspace-specific records out of the release.
+- Do not infer Windows or Linux live verification from the macOS run.
+
+## Historical v4.2.0 release checks
 
 See `docs/VALIDATION_v4.2.0.md` for current scope. Historical live checks are
 identified separately from local regressions and the configured idle timeout.

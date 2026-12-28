@@ -6,7 +6,7 @@ Orange Note 是面向 Claude Code、Codex 等 Agent 的通用操作技能。它�
 有界执行和任务跟踪整理成一组 CLI 命令，通过 BrowserSkill 使用已有浏览器登录状态，
 在受支持的 Jupyter 工作区中完成操作，无需向 Agent 复制登录凭据。
 
-**版本：v5.0.0 · 许可证：MIT**
+**版本：v5.1.0 · 许可证：MIT**
 
 ## 能做什么
 
@@ -26,8 +26,8 @@ Orange Note 是面向 Claude Code、Codex 等 Agent 的通用操作技能。它�
 
 ## 安装
 
-前置条件：Python 3、Edge 或 Chrome，以及已连接的 BrowserSkill CLI 和扩展。
-Python 端只使用标准库。参见 [BrowserSkill 安装与连接说明](docs/BROWSERSKILL_INSTALL.md)和 [macOS 设置](docs/MACOS.md)。
+前置条件：Windows、Python 3、Edge 或 Chrome，以及已连接的 BrowserSkill CLI 和扩展。
+Python 端只使用标准库。[BrowserSkill 安装与连接说明](docs/BROWSERSKILL_INSTALL.md)。
 
 将仓库内容放入对应技能目录，保留 `scripts/`、`agents/` 和文档：
 
@@ -101,7 +101,17 @@ python scripts/sn.py inspect /data/work/project/data.h5ad
 
 默认禁止覆盖已有文件；明确需要替换时使用 `--overwrite`。写入与上传先在同目录临时文件中
 完成写入和读回校验，再原子发布；覆盖前发生写入或校验失败会保留旧文件。
-下载先落到 `.part` 文件，完成验证后再发布；续传记录同时核对目标工作区和源文件身份。
+### v5.1.0 大文件续传
+
+macOS 上，`get` 和 `sync-down` 对至少 8 MiB 的新文件默认使用 `durable`。浏览器同时读取最多六个 16 MiB 分段，单次请求超时 45 秒，网络异常时最多重试五次。若已建立断点且服务连续返回 503，程序会逐步延长等待时间，最多再尝试恢复八次。工作区确认重启后，可先用 `scripts/sn --session <id> connect --refresh` 重新定位服务，再执行原下载命令。分段通过只监听本机的临时接收程序直接写到目标目录。每段同步到磁盘后，程序原子更新进度文件。无需设置浏览器的默认下载目录。
+
+```sh
+scripts/sn --session <id> get work/project/sample.bam --out ~/Downloads/sample.bam
+```
+
+**断网、进程退出或电脑重启后，保留目标旁的 .snpart 和 .snpart.json，重新运行同一命令。** 程序会重新验证工作区、源文件和已写分段的 SHA-256，只请求缺失或损坏的分段。可以关闭终端后再恢复。程序不会在开机时自行启动。进度以日志里的已确认字节为准，稀疏文件的表观大小可能更大。源文件变化时会停止，请改用新的输出路径。
+
+默认并行提交远端 SHA-256 计算任务，完成后校验全文件并发布。已有可信摘要时可传 `--expected-sha256 HEX`。若本机策略阻止回环连接，可选 `--transport parallel` 在浏览器拼接后自动保存到 ~/Downloads，或选 `--transport range` 按 256 KiB 顺序续传。旧 .part 和 .parallel.json 继续使用原有模式。连续且稳定的外部前缀可用 `--resume-from PREFIX --expected-sha256 HEX`，不可把稀疏 .snpart 当作连续前缀。
 
 文件路径 `work/...` 对应 `/data/work/...`；shell 默认工作目录是 `/data/work`，
 执行项目脚本时建议明确传入 `--cwd`。
@@ -162,7 +172,7 @@ python scripts/sn.py --session <用户要求关闭的ID> close
 - 使用当前登录账号的真实权限；命令执行不是隔离沙箱。详见 [SECURITY.md](SECURITY.md)。
 - 不导出浏览器 cookies、token 或 `_xsrf`；运行配置和任务回执不应提交到 Git。
 - 单次同步执行最长 50 秒，更长任务使用 `submit`；上传上限 4 MiB。
-- 下载按 256 KiB 分块。默认对不超过 64 MiB 的文件核对远端 SHA-256；更大文件报告 `size_only`。
+- Range 模式按 256 KiB 分块。get 可用 --expected-sha256 HEX 指定任意大小文件的校验值。旧版 range 和 parallel 模式默认对不超过 64 MiB 的文件核对远端 SHA-256；更大文件报告 `size_only`。
 - 服务端忽略 Range 并返回明显超出当前分块的整文件响应时，下载会在读取正文前失败。
 - 多对话使用独立逻辑 session；不带 `--session` 的旧命令仍使用共享状态。删除、覆盖和取消任务仍以用户授权为准。
 
@@ -177,8 +187,8 @@ node --test tests/runtime.test.cjs
 
 v4.1.0 已完成少量针对性检查，以及 3 个 Luna Agent 进入同一工作区的真实浏览器实测：
 独立内核、变量保留、重叠执行和关闭一个 session 不影响其他 session 均通过。
-本次变化见 [v5.0.0 更新说明](docs/RELEASE_v5.0.0.md)。
-历史检查见 [v4.2.0 验证记录](docs/VALIDATION_v4.2.0.md)和
-[v4.1.4 发布说明](docs/RELEASE_v4.1.4.md)；
+早期版本的检查范围见 [v4.2.0 验证记录](docs/VALIDATION_v4.2.0.md)，
+早期变化见 [v4.2.0 更新说明](docs/RELEASE_v4.2.0.md)，
+历史变化见 [v4.1.4 发布说明](docs/RELEASE_v4.1.4.md)；
 会话功能的历史实测见 [v4.1.0 记录](docs/VALIDATION_v4.1.0.md)，旧引擎的历史验证见
 [v4.0.1 记录](docs/VALIDATION_v4.0.1.md)，版本变化见 [CHANGELOG.md](CHANGELOG.md)。

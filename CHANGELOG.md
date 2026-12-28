@@ -1,5 +1,14 @@
 # Changelog
 
+## 5.1.0 — 2026-12-28
+
+- Stream six concurrent HTTP ranges directly into a durable local file on macOS.
+- Recover disjoint committed blocks after interruption, rehash each block, and
+  fetch only missing or damaged data. Retain previous range and browser modes.
+- Back off after temporary service errors and reuse committed ranges on recovery.
+- Verify large downloads with a background SHA-256 job before atomic publication.
+- Keep DCS authentication in the browser. Bind the per-transfer receiver to IPv4 loopback.
+
 ## 5.0.0 — 2026-11-26
 
 - Add safe pre-dispatch retries in `bsk()` for BrowserSkill 0.4+/0.5+ transient DOM

@@ -1,6 +1,8 @@
 # macOS controller
 
-This local adaptation retains the v4.2.0 remote Linux/Jupyter engine.
+Orange Note v5.1.0 uses durable concurrent downloads by default on macOS.
+Keep scripts/sn, scripts/sn.py, scripts/durable.js, scripts/parallel.js and
+scripts/jupyter_runtime.js together. See README.md for recovery commands.
 
 Use `scripts/sn doctor` and `scripts/sn session create --url "<workspace URL>"`.
 The launcher selects Codex's bundled Python or Homebrew Python. Override it with

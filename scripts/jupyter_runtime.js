@@ -32,7 +32,7 @@
   var B = discoverBase();
   // Keep in sync with CONTROLLER_VERSION in sn.py. A stale value makes a reinjection
   // of newer code a silent no-op, because the guard below returns early.
-  var runtimeKey = "5.0.0:" + B.basePath;
+  var runtimeKey = "5.1.0:" + B.basePath;
   if (window.__snRuntimeKey === runtimeKey && window.__codexJupyter) return;
   var apiUrl = function (p) { return B.baseUrl + String(p).replace(/^\//, ""); };
   var wsBase = (location.protocol === "https:" ? "wss://" : "ws://") + location.host + B.basePath;

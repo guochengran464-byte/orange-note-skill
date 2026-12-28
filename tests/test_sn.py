@@ -382,6 +382,182 @@ class BinaryTransferTests(unittest.TestCase):
 
         return starts, fake
 
+    def _parallel_setup(self, data):
+        downloads = Path(self._tmp.name)
+        meta = {"size": len(data), "last_modified": "t"}
+
+        def save(tab, expression, timeout, session):
+            if not expression.startswith("/*"):
+                return None
+            path, key, offset, size, name = json.loads("[" + expression.rsplit(")(", 1)[1][:-1] + "]")
+            self.assertRegex(name, r"^sn-[a-f0-9]{32}\.bin$")
+            (downloads / name).write_bytes(data[offset:])
+
+        def mock(obj, attr, **kw):
+            ctx = patch.object(obj, attr, **kw)
+            self.addCleanup(ctx.stop)
+            return ctx.start()
+
+        mock(sn.sys, "platform", new="darwin")
+        mock(sn.os.path, "expanduser", return_value=str(downloads))
+        mock(sn, "ensure_tab", return_value=1)
+        mock(sn, "ensure_session", return_value="s1")
+        mock(sn, "_remote_stat", return_value=meta)
+        return mock(sn, "_eval_js", side_effect=save)
+
+    @unittest.skipUnless(os.name == "posix", "requires positioned writes")
+    def test_auto_durable_resume_corrupt_and_missing(self):
+        data = b"abcdefghijklmn"
+        self._parallel_setup(data)
+        attempts = []
+        def receive(fd, state, receipt, contents, tab, session, ranges, resumed):
+            attempts.append((ranges, resumed))
+            for i in ([2,0] if len(attempts)==1 else [1,2,3]):
+                part = data[i*4:i*4+4]
+                os.pwrite(fd, part, i*4)
+                state["blocks"][str(i)] = hashlib.sha256(part).hexdigest()
+                sn._save_download_state(receipt, state)
+            if len(attempts)==1:
+                raise KeyboardInterrupt
+            return 1, 0
+        with patch.object(sn, "DURABLE_BLOCK", 4), patch.object(sn, "_receive_blocks", side_effect=receive):
+            with self.assertRaises(KeyboardInterrupt):
+                sn.get_file("work/file.bam", self.out, transport="durable", verify=False)
+            self.assertFalse(Path(self.out).exists())
+            with self.assertRaisesRegex(sn.Bridge, "source_changed"):
+                sn.get_file("work/other.bam", self.out, verify=False)
+            with open(self.out+".snpart","r+b") as fh:
+                fh.seek(8)
+                fh.write(b"X")
+            result = sn.get_file("work/file.bam", self.out, expected_sha256=hashlib.sha256(data).hexdigest())
+            self.assertEqual(attempts, [([[0,4]],0), ([[1,4]],4)])
+            self.assertEqual(result["resumed_from"],4)
+            self.assertEqual(Path(self.out).read_bytes(),data)
+            self.assertFalse(Path(self.out+".snpart.json").exists())
+
+    @unittest.skipUnless(os.name == "posix", "requires positioned writes")
+    def test_auto_durable_threshold(self):
+        self._parallel_setup(b"x" * (8 << 20))
+        with patch.object(sn, "_durable_file", return_value={"transport":"durable"}) as transfer:
+            self.assertEqual(sn.get_file("work/file.bam", self.out)["transport"], "durable")
+            transfer.assert_called_once()
+
+    @unittest.skipUnless(os.name == "posix", "requires positioned writes")
+    def test_receiver_limits_and_durable_commit(self):
+        import http.client
+        from urllib.parse import urlsplit
+        data = b"abcdef"
+        self._parallel_setup(data)
+        codes = []
+        def simulate(tab, expression, timeout, session):
+            if not expression.startswith("/*"):
+                return None
+            _, _, endpoint, _, _, _ = json.loads("[" + expression.rsplit(")(",1)[1][:-1] + "]")
+            url = urlsplit(endpoint)
+            self.assertEqual(url.hostname, "127.0.0.1")
+            def send(block, body, origin=sn.INNER_ORIGIN):
+                conn = http.client.HTTPConnection(url.hostname,url.port,timeout=3)
+                try:
+                    conn.request("POST",url.path+block,body,headers={"Origin":origin})
+                    response = conn.getresponse()
+                    response.read()
+                    codes.append(response.status)
+                finally:
+                    conn.close()
+            send("0", b"abcd","https://other.invalid")
+            send("2", b"abcd")
+            send("1", b"e")
+            send("1", b"ef")
+            send("1", b"xx")
+            send("0", b"abcd")
+            return {"bytes":6,"done":True,"retries":0}
+        with patch.object(sn, "DURABLE_BLOCK", 4), patch.object(sn, "_eval_js", side_effect=simulate):
+            result = sn.get_file("work/file.bam", self.out, transport="durable",
+                                 expected_sha256=hashlib.sha256(data).hexdigest())
+        self.assertEqual(result["verified"],"sha256")
+        self.assertEqual(codes, [403,400,400,204,409,204])
+        self.assertEqual(Path(self.out).read_bytes(),data)
+
+    def test_settling_after_kill_only_retries_read_only_list(self):
+        err = sn.Bridge("Previous operation is still settling; this action was not dispatched")
+        with patch.object(sn.time, "sleep"), patch.object(sn,"bsk",side_effect=[err,{"tabs":[]}]) as call:
+            self.assertEqual(sn._agent_tabs("s"),[])
+            self.assertEqual(call.call_count,2)
+        with patch.object(sn,"bsk",side_effect=sn.Bridge("cooperation_not_ready")) as call:
+            with self.assertRaises(sn.Bridge):
+                sn._agent_tabs("s")
+            call.assert_called_once()
+
+    def test_service_outage_retries_only_checkpointed_downloads(self):
+        error = sn.Bridge("durable_transfer_interrupted: Error: transient_503")
+        with patch.object(sn.time, "sleep") as wait, patch.object(sn, "_get_file_once",
+                side_effect=[error, error, {"ok": True}, sn.Bridge("jupyter_auth_required")]):
+            with self.assertRaises(sn.Bridge):
+                sn.get_file("work/file.bam", self.out)
+            wait.assert_not_called()
+            Path(self.out + ".snpart.json").write_text("{}")
+            self.assertTrue(sn.get_file("work/file.bam", self.out)["ok"])
+            wait.assert_called_once_with(10)
+            with self.assertRaisesRegex(sn.Bridge, "jupyter_auth_required"):
+                sn.get_file("work/file.bam", self.out)
+            wait.assert_called_once_with(10)
+
+    def test_explicit_browser_large_file(self):
+        data = b"x" * (8 << 20)
+        start = self._parallel_setup(data)
+        r = sn.get_file("work/file.bam", self.out, transport="parallel", expected_sha256=hashlib.sha256(data).hexdigest())
+        self.assertEqual(r["transport"], "parallel")
+        self.assertEqual(r["verified"], "sha256")
+        self.assertEqual(start.call_count, 2)
+        self.assertEqual(Path(self.out).read_bytes(), data)
+        self.assertFalse(Path(self.out + ".parallel.json").exists())
+
+    def test_browser_rechecks_receipt_without_double_download(self):
+        start = self._parallel_setup(b"abc")
+        with self.assertRaisesRegex(sn.Bridge, "checksum_mismatch"):
+            sn.get_file("work/file.bam", self.out, transport="parallel", expected_sha256="0"*64)
+        self.assertFalse(Path(self.out).exists())
+        with self.assertRaisesRegex(sn.Bridge, "receipt_mismatch"):
+            sn.get_file("work/other.bam", self.out)
+        sn.get_file("work/file.bam", self.out, expected_sha256=hashlib.sha256(b"abc").hexdigest())
+        self.assertEqual(start.call_count, 2)
+        self.assertEqual(Path(self.out).read_bytes(), b"abc")
+
+    def test_browser_rejects_truncated_file(self):
+        start = self._parallel_setup(b"abc")
+        save = start.side_effect
+        def truncate(*args):
+            save(*args)
+            if args[1].startswith("/*"):
+                next(Path(self._tmp.name).glob("sn-*.bin")).write_bytes(b"a")
+        start.side_effect = truncate
+        with self.assertRaisesRegex(sn.Bridge, "size_or_type_mismatch"):
+            sn.get_file("work/file.bam", self.out, transport="parallel")
+        self.assertFalse(Path(self.out).exists())
+
+    def test_browser_preserves_racing_destination(self):
+        start = self._parallel_setup(b"abc")
+        save = start.side_effect
+        def race(*args):
+            save(*args)
+            Path(self.out).write_bytes(b"another file")
+        start.side_effect = race
+        with self.assertRaisesRegex(ValueError, "local_file_exists"):
+            sn.get_file("work/file.bam", self.out, transport="parallel", verify=False)
+        self.assertEqual(Path(self.out).read_bytes(), b"another file")
+
+    def test_parallel_joins_verified_prefix(self):
+        self._parallel_setup(b"abcd")
+        prefix = Path(self._tmp.name) / "prefix"
+        prefix.write_bytes(b"ab")
+        with self.assertRaisesRegex(ValueError, "requires_expected"):
+            sn.get_file("work/file.bam", self.out, resume_from=prefix)
+        result = sn.get_file("work/file.bam", self.out, resume_from=prefix,
+                             expected_sha256=hashlib.sha256(b"abcd").hexdigest())
+        self.assertEqual(result["resumed_from"], 2)
+        self.assertEqual(prefix.read_bytes(), b"ab")
+        self.assertEqual(Path(self.out).read_bytes(), b"abcd")
+
     def test_get_streams_chunks_verifies_sha256_and_keeps_no_part(self):
         data = bytes(range(256)) * (sn.TRANSFER_CHUNK // 128)
         starts, fake = self._stream(data)

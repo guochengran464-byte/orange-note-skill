@@ -14,6 +14,11 @@ selected browser workspace. Code execution is real account access, not an OS san
   new destinations use no-clobber publication and authorized replacements preserve
   the old file if staging or verification fails.
   Default downloads publish without replacing an existing local destination.
+- Durable downloads bind a temporary receiver to 127.0.0.1 on a random port.
+  It accepts only the DCS inner origin and a per-run random path, enforces
+  requested block indexes and sizes, and exposes no file read interface.
+  The browser omits credentials and referrer when forwarding file bytes.
+  Keep the partial and its manifest private. A full digest is checked by default.
 - Background-job records use private permissions. Commands are retained in the
   job manifest and script, so never include credentials in a submitted command.
 - Kernel cleanup targets only locally recorded controller-owned kernels.
