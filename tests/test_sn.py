@@ -558,6 +558,86 @@ class BinaryTransferTests(unittest.TestCase):
         self.assertEqual(prefix.read_bytes(), b"ab")
         self.assertEqual(Path(self.out).read_bytes(), b"abcd")
 
+    def _retry_interrupted_prefix_join(self, leftover, suffix=".joined"):
+        data = b"abcdefgh"
+        start = self._parallel_setup(data)
+        prefix = Path(self._tmp.name) / "prefix"
+        prefix.write_bytes(data[:3])
+        # First attempt leaves a valid staged tail and matching receipt.
+        with self.assertRaisesRegex(sn.Bridge, "checksum_mismatch"):
+            sn.get_file("work/file.bam", self.out, resume_from=prefix,
+                        expected_sha256="0" * 64)
+        self.assertFalse(Path(self.out).exists())
+        receipt = Path(self.out + ".parallel.json")
+        token = json.loads(receipt.read_text())["token"]
+        tail = Path(self._tmp.name) / ("sn-" + token + ".bin")
+        self.assertEqual(tail.read_bytes(), data[3:])
+        # Represent a killed v5.1.0 process (partial OR complete assembly).
+        abandoned = Path(str(tail) + suffix)
+        abandoned.write_bytes(leftover)
+        calls_before = start.call_count
+        result = sn.get_file("work/file.bam", self.out, resume_from=prefix,
+                             expected_sha256=hashlib.sha256(data).hexdigest())
+        self.assertEqual(start.call_count, calls_before)
+        self.assertEqual(result["resumed_from"], 3)
+        self.assertEqual(result["verified"], "sha256")
+        self.assertEqual(Path(self.out).read_bytes(), data)
+        self.assertEqual(prefix.read_bytes(), data[:3])
+        self.assertEqual(abandoned.read_bytes(), leftover)
+        self.assertFalse(tail.exists())
+        self.assertFalse(receipt.exists())
+        self.assertEqual(set(Path(self._tmp.name).glob("sn-*.bin.joined.*")),
+                         {abandoned} if suffix.startswith(".joined.") else set())
+
+    def test_parallel_resume_after_partial_abandoned_join(self):
+        self._retry_interrupted_prefix_join(b"ab")
+
+    def test_parallel_resume_after_complete_abandoned_join(self):
+        self._retry_interrupted_prefix_join(b"XXXXXXXX")
+
+    def test_parallel_resume_after_new_style_abandoned_join(self):
+        self._retry_interrupted_prefix_join(b"abc", ".joined.abandoned")
+
+    def test_parallel_prefix_copy_failure_retains_receipt_and_tail(self):
+        data = b"abcdefgh"
+        start = self._parallel_setup(data)
+        prefix = Path(self._tmp.name) / "prefix"
+        prefix.write_bytes(data[:3])
+        expected = hashlib.sha256(data).hexdigest()
+        with patch.object(sn.shutil, "copyfileobj", side_effect=OSError("disk write failed")):
+            with self.assertRaisesRegex(OSError, "disk write failed"):
+                sn.get_file("work/file.bam", self.out, resume_from=prefix,
+                            expected_sha256=expected)
+        self.assertFalse(Path(self.out).exists())
+        self.assertEqual(list(Path(self._tmp.name).glob("sn-*.bin.joined*")), [])
+        self.assertTrue(Path(self.out + ".parallel.json").exists())
+        self.assertEqual(next(Path(self._tmp.name).glob("sn-*.bin")).read_bytes(), data[3:])
+        calls_before = start.call_count
+        result = sn.get_file("work/file.bam", self.out, resume_from=prefix,
+                             expected_sha256=expected)
+        self.assertEqual(start.call_count, calls_before)
+        self.assertEqual(result["verified"], "sha256")
+        self.assertEqual(prefix.read_bytes(), data[:3])
+        self.assertEqual(Path(self.out).read_bytes(), data)
+
+    def test_parallel_rejects_changed_prefix_without_publishing(self):
+        data = b"abcdefgh"
+        start = self._parallel_setup(data)
+        prefix = Path(self._tmp.name) / "prefix"
+        prefix.write_bytes(b"xyz")
+        expected = hashlib.sha256(data).hexdigest()
+        with self.assertRaisesRegex(sn.Bridge, "checksum_mismatch"):
+            sn.get_file("work/file.bam", self.out, resume_from=prefix,
+                        expected_sha256=expected)
+        self.assertFalse(Path(self.out).exists())
+        self.assertEqual(prefix.read_bytes(), b"xyz")
+        self.assertEqual(list(Path(self._tmp.name).glob("sn-*.bin.joined*")), [])
+        calls_before = start.call_count
+        prefix.write_bytes(data[:3])
+        sn.get_file("work/file.bam", self.out, resume_from=prefix, expected_sha256=expected)
+        self.assertEqual(start.call_count, calls_before)
+        self.assertEqual(Path(self.out).read_bytes(), data)
+
     def test_get_streams_chunks_verifies_sha256_and_keeps_no_part(self):
         data = bytes(range(256)) * (sn.TRANSFER_CHUNK // 128)
         starts, fake = self._stream(data)

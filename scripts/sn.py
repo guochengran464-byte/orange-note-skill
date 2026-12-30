@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Orange Note browser-backed agent operations, v5.1.0.
+"""Orange Note browser-backed agent operations, v5.1.1.
 Provides file inspection/transfer, bounded execution and persistent jobs through
 the built-in Jupyter workspace connector. Browser credentials stay in the page.
 The existing sn.py filename and runtime configuration remain compatible.
@@ -12,7 +12,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 HERE = os.path.dirname(os.path.abspath(__file__))
 SKILL_DIR = os.path.dirname(HERE)
 RUNTIME_JS_PATH = os.path.join(HERE, "jupyter_runtime.js")
-CONTROLLER_VERSION = "5.1.0"
+CONTROLLER_VERSION = "5.1.1"
 LOGICAL_SESSION_ID = None
 _ACTIVE_BROWSER_SESSION = None
 
@@ -1324,17 +1324,24 @@ def _parallel_file(contents, tab, session_id, out, record, downloads, prefix=Non
     if os.path.islink(staged) or not os.path.isfile(staged) or os.path.getsize(staged) != size-offset:
         raise Bridge("parallel_download_size_or_type_mismatch: " + staged)
     if prefix:
-        combined = staged + ".joined"
-        with open(combined, "xb") as dest:
-            try:
+        # A hard stop can leave a joined file behind even though the receipt
+        # and downloaded tail are still usable. Assemble in a new exclusive
+        # temporary file, never trust or remove a previous attempt's output.
+        import tempfile
+        dest = tempfile.NamedTemporaryFile(
+            mode="wb", prefix=name + ".joined.", dir=downloads, delete=False)
+        combined = dest.name
+        try:
+            with dest:
                 for src in (prefix, staged):
                     with open(src, "rb") as fh:
                         shutil.copyfileobj(fh, dest, 4 << 20)
                 if dest.tell() != size:
                     raise Bridge("resume_prefix_changed")
-            except BaseException:
-                os.remove(combined)
-                raise
+        except BaseException:
+            # Close before unlinking, including on Windows.
+            os.remove(combined)
+            raise
         return combined, elapsed, offset, staged
     return staged, elapsed, 0, None
 

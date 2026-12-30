@@ -7,7 +7,7 @@ description: >
   when the user requests Orange Note or authorizes operations in that workspace.
 ---
 
-# Orange Note — v5.1.0
+# Orange Note — v5.1.1
 
 Local macOS adaptation: use `scripts/sn` in place of `python scripts/sn.py` on
 macOS/Linux. It finds Codex's bundled Python without invoking Apple's developer
