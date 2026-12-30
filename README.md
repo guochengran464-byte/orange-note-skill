@@ -6,7 +6,7 @@ Orange Note 是面向 Claude Code、Codex 等 Agent 的通用操作技能。它�
 有界执行和任务跟踪整理成一组 CLI 命令，通过 BrowserSkill 使用已有浏览器登录状态，
 在受支持的 Jupyter 工作区中完成操作，无需向 Agent 复制登录凭据。
 
-**版本：v5.1.0 · 许可证：MIT**
+**版本：v5.1.1 · 许可证：MIT**
 
 ## 能做什么
 
@@ -112,6 +112,8 @@ scripts/sn --session <id> get work/project/sample.bam --out ~/Downloads/sample.b
 **断网、进程退出或电脑重启后，保留目标旁的 .snpart 和 .snpart.json，重新运行同一命令。** 程序会重新验证工作区、源文件和已写分段的 SHA-256，只请求缺失或损坏的分段。可以关闭终端后再恢复。程序不会在开机时自行启动。进度以日志里的已确认字节为准，稀疏文件的表观大小可能更大。源文件变化时会停止，请改用新的输出路径。
 
 默认并行提交远端 SHA-256 计算任务，完成后校验全文件并发布。已有可信摘要时可传 `--expected-sha256 HEX`。若本机策略阻止回环连接，可选 `--transport parallel` 在浏览器拼接后自动保存到 ~/Downloads，或选 `--transport range` 按 256 KiB 顺序续传。旧 .part 和 .parallel.json 继续使用原有模式。连续且稳定的外部前缀可用 `--resume-from PREFIX --expected-sha256 HEX`，不可把稀疏 .snpart 当作连续前缀。
+
+v5.1.1 修复手动前缀续传拼接中断后的重试：保留原始前缀、已下载的尾部（`sn-<token>.bin`）及 `.parallel.json`，重新运行原命令即可。旧的 `.joined` 或 `.joined.*` 不参与新的拼接，也不会被自动删除；确认没有进行中的同一下载且最终文件已校验通过后，可手动清理这些残留的拼接临时文件以释放空间。
 
 文件路径 `work/...` 对应 `/data/work/...`；shell 默认工作目录是 `/data/work`，
 执行项目脚本时建议明确传入 `--cwd`。

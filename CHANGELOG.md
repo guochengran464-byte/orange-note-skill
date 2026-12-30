@@ -1,5 +1,11 @@
 # Changelog
 
+## 5.1.1 — 2026-12-30
+
+- Fix manual `--resume-from` retries after interrupted prefix/tail assembly.
+  Each attempt uses a new exclusive temporary file, reuses the saved tail,
+  and still verifies the full SHA-256 before publication.
+
 ## 5.1.0 — 2026-12-28
 
 - Stream six concurrent HTTP ranges directly into a durable local file on macOS.
